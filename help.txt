@@ -1,0 +1,458 @@
+Implementar expiración de tokens y refresh tokens
+
+### Configuración de expiración de tokens
+
+En `config/sanctum.php`:
+
+```php
+return [
+    'expiration' => 60 * 2, // 2 horas en minutos (null para no expirar)
+];
+```
+
+### Modificación del controlador de login
+
+```php
+use Carbon\Carbon;
+
+public function login(Request $request): JsonResponse
+{
+    $validator = Validator::make($request->all(), [
+        'email' => 'required|email',
+        'password' => 'required|string',
+    ], [
+        'email.required' => 'Email is required.',
+        'email.email' => 'Email must be valid.',
+        'password.required' => 'Password is required.',
+    ]);
+
+    if ($validator->fails()) {
+        return response()->json([
+            'success' => false,
+            'errors' => $validator->errors()
+        ], 422);
+    }
+
+    if (!Auth::attempt($request->only('email', 'password'))) {
+        return response()->json([
+            'success' => false,
+            'message' => 'Incorrect credentials'
+        ], 401);
+    }
+
+    $user = User::where('email', $request->email)->firstOrFail();
+    
+    // Eliminar tokens expirados
+    $user->tokens()->where('created_at', '<', now()->subHours(2))->delete();
+    
+    $token = $user->createToken('auth_token')->plainTextToken;
+    
+    // Calcular fecha de expiración
+    $expiresAt = now()->addHours(2);
+
+    return response()->json([
+        'success' => true,
+        'data' => [
+            'user' => $user->load('roles:name'),
+            'access_token' => $token,
+            'token_type' => 'Bearer',
+            'expires_at' => $expiresAt->toISOString(),
+            'expires_in' => 2 * 60 * 60, // 2 horas en segundos
+        ],
+        'message' => 'Login successful'
+    ]);
+}
+```
+
+### Crear endpoint para refresh token
+
+```php
+public function refreshToken(Request $request): JsonResponse
+{
+    try {
+        $user = $request->user();
+        
+        // Revocar el token actual
+        $request->user()->currentAccessToken()->delete();
+        
+        // Crear nuevo token
+        $token = $user->createToken('auth_token')->plainTextToken;
+        $expiresAt = now()->addHours(2);
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'access_token' => $token,
+                'token_type' => 'Bearer',
+                'expires_at' => $expiresAt->toISOString(),
+                'expires_in' => 2 * 60 * 60,
+            ],
+            'message' => 'Token refreshed successfully'
+        ]);
+        
+    } catch (\Exception $e) {
+        return response()->json([
+            'success' => false,
+            'message' => 'Unable to refresh token'
+        ], 401);
+    }
+}
+
+public function logout(Request $request): JsonResponse
+{
+    try {
+        // Revocar el token actual
+        $request->user()->currentAccessToken()->delete();
+        
+        return response()->json([
+            'success' => true,
+            'message' => 'Logged out successfully'
+        ]);
+        
+    } catch (\Exception $e) {
+        return response()->json([
+            'success' => false,
+            'message' => 'Error during logout'
+        ], 500);
+    }
+}
+```
+
+### Middleware para verificar token expirado
+
+```bash
+php artisan make:middleware CheckTokenExpiration
+```
+
+En `app/Http/Middleware/CheckTokenExpiration.php`:
+
+```php
+<?php
+
+namespace App\Http\Middleware;
+
+use Closure;
+use Illuminate\Http\Request;
+
+class CheckTokenExpiration
+{
+    public function handle(Request $request, Closure $next)
+    {
+        $user = $request->user();
+        
+        if ($user && $user->currentAccessToken()) {
+            $tokenCreatedAt = $user->currentAccessToken()->created_at;
+            
+            // Verificar si el token ha expirado (2 horas)
+            if ($tokenCreatedAt->lt(now()->subHours(2))) {
+                $user->currentAccessToken()->delete();
+                
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Token expired'
+                ], 401);
+            }
+        }
+        
+        return $next($request);
+    }
+}
+```
+
+Registra el middleware en `bootstrap/app.php`:
+
+```php
+->withMiddleware(function (Middleware $middleware) {
+    $middleware->api(prepend: [
+        \App\Http\Middleware\CorsMiddleware::class,
+        \Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class,
+    ]);
+    
+    $middleware->alias([
+        'token.expiration' => \App\Http\Middleware\CheckTokenExpiration::class,
+    ]);
+})
+```
+
+### Rutas API
+
+En `routes/api.php`:
+
+```php
+Route::post('/login', [AuthController::class, 'login']);
+Route::post('/logout', [AuthController::class, 'logout'])->middleware(['auth:sanctum', 'token.expiration']);
+Route::post('/refresh-token', [AuthController::class, 'refreshToken'])->middleware(['auth:sanctum', 'token.expiration']);
+
+// Tus rutas protegidas
+Route::middleware(['auth:sanctum', 'token.expiration'])->group(function () {
+    Route::get('/user', function (Request $request) {
+        return $request->user();
+    });
+    
+    // ... otras rutas protegidas
+});
+```
+
+## 3. Configuración en el Frontend (React)
+
+### Hook personalizado para manejar autenticación
+
+```jsx
+// hooks/useAuth.js
+import { useState, useEffect, useCallback } from 'react';
+
+const useAuth = () => {
+    const [token, setToken] = useState(localStorage.getItem('token'));
+    const [tokenExpiry, setTokenExpiry] = useState(localStorage.getItem('tokenExpiry'));
+
+    const login = useCallback((newToken, expiresIn) => {
+        const expiryDate = new Date(new Date().getTime() + expiresIn * 1000);
+        
+        setToken(newToken);
+        setTokenExpiry(expiryDate.toISOString());
+        
+        localStorage.setItem('token', newToken);
+        localStorage.setItem('tokenExpiry', expiryDate.toISOString());
+    }, []);
+
+    const logout = useCallback(async () => {
+        try {
+            await fetch('http://localhost:8000/api/logout', {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/json',
+                },
+            });
+        } catch (error) {
+            console.error('Logout error:', error);
+        } finally {
+            setToken(null);
+            setTokenExpiry(null);
+            localStorage.removeItem('token');
+            localStorage.removeItem('tokenExpiry');
+        }
+    }, [token]);
+
+    const refreshToken = useCallback(async () => {
+        try {
+            const response = await fetch('http://localhost:8000/api/refresh-token', {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/json',
+                },
+            });
+
+            if (response.ok) {
+                const data = await response.json();
+                login(data.data.access_token, data.data.expires_in);
+                return true;
+            }
+            return false;
+        } catch (error) {
+            console.error('Token refresh error:', error);
+            return false;
+        }
+    }, [token, login]);
+
+    // Verificar expiración del token periódicamente
+    useEffect(() => {
+        const checkTokenExpiry = async () => {
+            if (token && tokenExpiry) {
+                const timeUntilExpiry = new Date(tokenExpiry).getTime() - new Date().getTime();
+                
+                // Si el token expira en menos de 5 minutos, refrescar
+                if (timeUntilExpiry < 5 * 60 * 1000 && timeUntilExpiry > 0) {
+                    const refreshed = await refreshToken();
+                    if (!refreshed) {
+                        logout();
+                    }
+                } else if (timeUntilExpiry <= 0) {
+                    // Token ya expiró
+                    logout();
+                }
+            }
+        };
+
+        const interval = setInterval(checkTokenExpiry, 60000); // Verificar cada minuto
+        return () => clearInterval(interval);
+    }, [token, tokenExpiry, refreshToken, logout]);
+
+    return {
+        token,
+        login,
+        logout,
+        refreshToken,
+        isAuthenticated: !!token,
+    };
+};
+
+export default useAuth;
+```
+
+### Interceptor de Axios para manejar tokens
+
+```jsx
+// utils/api.js
+import axios from 'axios';
+
+const api = axios.create({
+    baseURL: 'http://localhost:8000/api',
+});
+
+let isRefreshing = false;
+let failedQueue = [];
+
+const processQueue = (error, token = null) => {
+    failedQueue.forEach(prom => {
+        if (error) {
+            prom.reject(error);
+        } else {
+            prom.resolve(token);
+        }
+    });
+
+    failedQueue = [];
+};
+
+api.interceptors.request.use(
+    (config) => {
+        const token = localStorage.getItem('token');
+        if (token) {
+            config.headers.Authorization = `Bearer ${token}`;
+        }
+        return config;
+    },
+    (error) => {
+        return Promise.reject(error);
+    }
+);
+
+api.interceptors.response.use(
+    (response) => response,
+    async (error) => {
+        const originalRequest = error.config;
+
+        if (error.response?.status === 401 && !originalRequest._retry) {
+            if (isRefreshing) {
+                return new Promise((resolve, reject) => {
+                    failedQueue.push({ resolve, reject });
+                }).then(token => {
+                    originalRequest.headers.Authorization = `Bearer ${token}`;
+                    return api(originalRequest);
+                }).catch(err => {
+                    return Promise.reject(err);
+                });
+            }
+
+            originalRequest._retry = true;
+            isRefreshing = true;
+
+            try {
+                const token = localStorage.getItem('token');
+                const response = await axios.post('http://localhost:8000/api/refresh-token', {}, {
+                    headers: {
+                        'Authorization': `Bearer ${token}`
+                    }
+                });
+
+                const newToken = response.data.data.access_token;
+                localStorage.setItem('token', newToken);
+                
+                processQueue(null, newToken);
+                originalRequest.headers.Authorization = `Bearer ${newToken}`;
+                
+                return api(originalRequest);
+            } catch (refreshError) {
+                processQueue(refreshError, null);
+                localStorage.removeItem('token');
+                localStorage.removeItem('tokenExpiry');
+                window.location.href = '/login';
+                return Promise.reject(refreshError);
+            } finally {
+                isRefreshing = false;
+            }
+        }
+
+        return Promise.reject(error);
+    }
+);
+
+export default api;
+```
+
+### Componente de Login
+
+```jsx
+// components/Login.js
+import React, { useState } from 'react';
+import useAuth from '../hooks/useAuth';
+import api from '../utils/api';
+
+const Login = () => {
+    const [email, setEmail] = useState('');
+    const [password, setPassword] = useState('');
+    const [error, setError] = useState('');
+    const { login } = useAuth();
+
+    const handleSubmit = async (e) => {
+        e.preventDefault();
+        setError('');
+
+        try {
+            const response = await api.post('/login', {
+                email,
+                password
+            });
+
+            if (response.data.success) {
+                login(
+                    response.data.data.access_token,
+                    response.data.data.expires_in
+                );
+                // Redirigir al dashboard
+            }
+        } catch (err) {
+            setError(err.response?.data?.message || 'Login failed');
+        }
+    };
+
+    return (
+        <form onSubmit={handleSubmit}>
+            <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Email"
+                required
+            />
+            <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Password"
+                required
+            />
+            {error && <div className="error">{error}</div>}
+            <button type="submit">Login</button>
+        </form>
+    );
+};
+
+export default Login;
+```
+
+## Consideraciones de seguridad adicionales:
+
+1. **Tiempos de expiración**: 2 horas para access tokens es razonable, pero puedes ajustarlo según tus necesidades de seguridad.
+
+2. **Refresh tokens**: Considera implementar refresh tokens separados con mayor tiempo de expiración.
+
+3. **Revocación**: Los tokens se revocan automáticamente al hacer logout.
+
+4. **Almacenamiento seguro**: En producción, considera usar cookies HttpOnly para almacenar tokens.
+
+5. **Rate limiting**: Implementa rate limiting en los endpoints de login y refresh.
+
+Esta implementación te proporcionará un sistema de autenticación seguro con tokens que expiran y capacidad de refresh automática.
